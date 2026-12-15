@@ -333,7 +333,7 @@ with get_conn() as conn:
 # [6c] 发送超时但其实发出去了：到自己时间线上找回，按已发送处理，不重发
 client.reply = lambda text, rid, media_ids=None: (_ for _ in ()).throw(NetworkError("timeout"))
 me = client.get_me()
-found = TweetData(tweet_id="777000111", author_id=me.user_id, author_handle=me.handle, text="回归测试文案", lang="zh",
+found = TweetData(tweet_id="777000111", author_id=me.user_id, author_handle=me.handle, text="回归测试文案 " + tid_str, lang="zh",
                   created_at=datetime.now(timezone.utc), is_retweet=False, in_reply_to_tweet_id=tid_str)
 orig_gut = client.get_user_tweets
 client.get_user_tweets = lambda *a, **k: FetchResult(tweets=[found], newest_id="777000111", reads_consumed=1)

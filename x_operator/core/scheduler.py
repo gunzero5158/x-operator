@@ -391,9 +391,6 @@ def run_startup_recovery(jobs: Jobs) -> list[str]:
     """启动补扫：过期清扫 + 残留 sending 处理 + 定时发帖计划补算/错过判定。"""
     msgs: list[str] = []
     now_dt = datetime.now(timezone.utc)
-    n = expire_stale()
-    if n:
-        msgs.append(f"过期清理：{n} 条未发送回复已标记过期")
     with get_conn() as conn:
         # 残留 sending（上次异常退出）：已经拿到 X 的 id 的 → 其实发出去了，标 sent；
         # 没拿到 id 的不能重发（不知道有没有发出去），标失败并提示人工到 X 上确认
@@ -402,10 +399,15 @@ def run_startup_recovery(jobs: Jobs) -> list[str]:
             msgs.append(f"恢复：{cur.rowcount} 条发送中断的条目已确认发出（有 X 的推文 id）")
         cur = conn.execute(
             "UPDATE review_queue SET status='failed', decided_at=?, "
-            "error_msg='程序中断时正在发送，无法确认是否已发出。请到 X 上看一下：没发出的话在抓取记录里重新生成' "
-            "WHERE status='sending'", (utcnow_iso(),))
+            "error_msg='发送结果未知，无法确认是否已发出' "
+            "WHERE status='sending' OR (status='approved' AND retry_count>0 AND sent_tweet_id IS NULL)",
+            (utcnow_iso(),))
         if cur.rowcount:
             msgs.append(f"恢复：{cur.rowcount} 条发送中断、结果未知的条目已标记失败（请到 X 上确认，勿盲目重发）")
+        # 先隔离旧版超时重试，再处理时效，避免允许对结果不明的条目强制发送。
+        n = expire_queue_items(conn, now_dt)
+        if n:
+            msgs.append(f"过期清理：{n} 条未发送回复已标记过期")
         # 定时发帖计划：next_run_at 为空的 active 计划补算；错过太久（超过宽限）的按错过处理
         grace_h = max(0, config.get_int("grace_period_hours", 2))
         rows = conn.execute(

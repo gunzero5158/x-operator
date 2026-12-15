@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from .batch_bar import BatchBar
-from ..core.error_types import ERROR_LABELS, error_filter
+from ..core.error_types import ERROR_LABELS, SESSION_ERROR, UNKNOWN_SEND, error_filter, error_type
 from .filter_url import bind_filter_url, update_filter_keys
 from .pagination import pagination
 from .i18n import Labels, t as _tr
@@ -588,8 +588,18 @@ def register(jobs) -> None:
                           type="positive" if ok else "warning", multi_line=True)
                 render()
 
-            def restore_failed_cb(it):
-                done, detail = jobs.guard.restore_failed(it["id"])
+            async def restore_failed_cb(it):
+                unknown = error_type(it["error_msg"]) == "unknown"
+                if unknown:
+                    state["busy"] += 1
+                    try:
+                        if not await confirm(_tr(UNKNOWN_SEND), _tr('请先到 X 核实。若已发出或无法确定，请取消，以免重复发送。'),
+                                             ok_label=_tr('已确认未发出'), color="warning"):
+                            return
+                    finally:
+                        state["busy"] -= 1
+                done, detail = jobs.guard.restore_failed(it["id"], expected_account_id=it["account_id"],
+                                                         confirmed_unsent=unknown)
                 ui.notify(detail, type="positive" if done else "negative", multi_line=True)
                 if done:
                     render()
@@ -825,6 +835,14 @@ async def _attach_dialog(initial: list[str]):
     return await dlg
 
 
+def _error_text(message):
+    if error_type(message) == "unknown":
+        return _tr('发送结果未知，请先到 X 核实后逐条恢复。')
+    if (message or "").startswith(SESSION_ERROR):
+        return _tr(SESSION_ERROR)
+    return message
+
+
 def _card(it, refresh, delete_cb, swap_cb, verify_cb, attach_cb, shorten_cb, dirty: set, recheck_cb=None, force_cb=None, send_now_cb=None,
           restore_failed_cb=None, force_send_cb=None, select_cb=None, selected=False, checkboxes=None, editors=None, limits=None, account_options=None):
     files = media.parse_files(it["final_media_files"])
@@ -838,7 +856,7 @@ def _card(it, refresh, delete_cb, swap_cb, verify_cb, attach_cb, shorten_cb, dir
                 if checkboxes is not None:
                     checkboxes.append(checkbox)
             if it["status"] == "pending" and it["error_msg"]:
-                ui.label(_tr('上次发送失败：{p0}（已捞回，批准前请确认问题已解决）', p0=it['error_msg'])).classes("text-xs text-red-600 w-full")
+                ui.label(_tr('上次发送失败：{p0}（已捞回，批准前请确认问题已解决）', p0=_error_text(it['error_msg']))).classes("text-xs text-red-600 w-full")
             if it["status"] == "pending":
                 opts = _active_account_options() if account_options is None else account_options
                 if it["account_id"] not in opts:
@@ -972,7 +990,9 @@ def _card(it, refresh, delete_cb, swap_cb, verify_cb, attach_cb, shorten_cb, dir
                 ui.button(_tr('突破规则并发送'), icon="send", on_click=lambda: force_send_cb(it)).props("outline dense color=orange")
             elif it["status"] == "failed":
                 with ui.column().classes("w-full items-start gap-3"):
-                    ui.label(_tr('发送失败') + (f" · {it['error_msg']}" if it["error_msg"] else "")).classes("text-sm text-red-600 break-words w-full")
+                    detail = _error_text(it["error_msg"])
+                    label = detail if error_type(it["error_msg"]) == "unknown" else _tr('发送失败') + (f" · {detail}" if detail else "")
+                    ui.label(label).classes("text-sm text-red-600 break-words w-full")
                     ui.button(_tr('捞回待审核'), icon="restore", on_click=lambda: restore_failed_cb(it)).props("outline dense color=orange") \
                         .tooltip(_tr('放回待审核、重试次数清零，批准后按正常流程重新发；失败原因会留在条目上供参考'))
             else:

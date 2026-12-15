@@ -259,3 +259,18 @@ async def test_error_filter_ui_selection_and_reload(user: User, pages):
     await user.should_see(f'queue-select-{other}')
     await user.should_not_see(f'queue-select-{selected}')
     await user.should_see('已选 0 条')
+
+
+async def test_unknown_requires_individual_confirmation(user: User, pages):
+    from x_operator.core.error_types import UNKNOWN_SEND
+    qid = task("failed")
+    edit("UPDATE review_queue SET error_msg=? WHERE id=?", (UNKNOWN_SEND, qid))
+    assert not queue_actions.apply_selected(Jobs(), "restore", records(qid))["done"]
+    await user.open("/queue?status=failed&error_kind=unknown")
+    await user.should_see("发送结果未知，请先到 X 核实后逐条恢复。")
+    click(user, "捞回待审核")
+    await user.should_see("已确认未发出")
+    assert row(qid)["status"] == "failed"
+    click(user, "已确认未发出")
+    await user.should_see("已捞回")
+    assert row(qid)["status"] == "pending"

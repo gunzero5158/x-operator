@@ -22,7 +22,7 @@ from ..adapters.base import (AuthExpired, DuplicateContent, MediaError, NetworkE
                              PostResult, RateLimited, TargetNotFound, XClientError)
 from ..db.database import get_conn, parse_iso, to_iso, utcnow_iso
 from . import media, textlimit
-from .error_types import error_type
+from .error_types import UNKNOWN_SEND, error_type
 from .compliance import ComplianceGuard, GuardCode, expire_queue_items, next_allowed_key
 
 log = logging.getLogger("x_operator.dispatcher")
@@ -245,9 +245,11 @@ class Dispatcher:
                              + "。请在任务队列删减正文或换 Premium 账号后重新处理")
             return False
         files = media.parse_files(item["final_media_files"] if "final_media_files" in item.keys() else None)
+        submitting = False
         try:
             # 附件：发送前才用本账号上传（media_id 只对上传的账号有效且很快过期）
             media_ids = media.upload_all(client, files) if files else []
+            submitting = True
             if tgt is not None:
                 res = client.reply(item["final_text"], tgt["tweet_id"], media_ids or None)
             else:
@@ -266,10 +268,13 @@ class Dispatcher:
             self._defer_for_rate_limit(account, item, e)
             return False
         except NetworkError as e:
+            if not submitting:
+                self._set_status(item["id"], "failed", error_msg=str(e))
+                return False
             # 超时/断网：请求可能其实已经到了 X。先到自己时间线上找一下，找到了就按发出处理，绝不盲目重发
             res = self._find_just_sent(client, account, item, tgt)
             if res is None:
-                self._retry_or_fail(item, str(e))
+                self._set_status(item["id"], "failed", error_msg=UNKNOWN_SEND)
                 return False
             log.warning("条目 #%s 发送时报网络错误，但在时间线上找到了已发出的推文 %s，按成功处理", item["id"], res.tweet_id)
         except XClientError as e:
@@ -338,7 +343,7 @@ class Dispatcher:
 
     def _find_just_sent(self, client, account: sqlite3.Row, item: sqlite3.Row,
                         tgt: sqlite3.Row | None) -> PostResult | None:
-        """发送请求超时后，到自己时间线上找刚才那条：回复看「回的是不是同一条推文」，发帖看正文是否一致。"""
+        """发送请求超时后，到自己时间线上找刚才那条：正文和回复目标都必须一致。"""
         from .monitor import _log_read
         try:
             me = client.get_me()
@@ -350,12 +355,12 @@ class Dispatcher:
         cutoff = datetime.now(timezone.utc) - JUST_SENT_WINDOW
         want = _text_key(item["final_text"])
         for t in fr.tweets:
-            if t.created_at < cutoff:
+            if t.created_at < cutoff or not want or _text_key(t.text) != want:
                 continue
             if tgt is not None:
                 if t.in_reply_to_tweet_id == tgt["tweet_id"]:
                     return PostResult(tweet_id=t.tweet_id)
-            elif _text_key(t.text) == want:
+            elif not t.in_reply_to_tweet_id:
                 return PostResult(tweet_id=t.tweet_id)
         return None
 
@@ -406,16 +411,6 @@ class Dispatcher:
                 (status, skip_reason, error_msg, utcnow_iso(), item_id))
             if status == "skipped" and skip_reason == GuardCode.TARGET_EXPIRED.value:
                 expire_queue_items(conn, datetime.now(timezone.utc), item_id=item_id)
-            conn.commit()
-
-    def _retry_or_fail(self, item: sqlite3.Row, err: str) -> None:
-        with get_conn() as conn:
-            if item["retry_count"] < 2:
-                conn.execute("UPDATE review_queue SET status='approved', retry_count=retry_count+1, error_msg=? WHERE id=?",
-                             (err, item["id"]))
-            else:
-                conn.execute("UPDATE review_queue SET status='failed', error_msg=? WHERE id=?",
-                             (err, item["id"]))
             conn.commit()
 
     def _set_account_auth_error(self, account_id: int) -> None:

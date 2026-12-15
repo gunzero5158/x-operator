@@ -24,7 +24,7 @@ from .langdetect import LANG_LABEL  # noqa: F401  规则页等处仍从 search �
 from .langdetect import lang_allowed, lang_name, rule_langs_normalized, x_search_code
 from .matcher import MatchEngine
 from .search_lifecycle import active_rule, check_rule, SearchCancelled
-from .monitor import (FILTER_REASONS, _log_read, _row_int,
+from .monitor import (FILTER_REASONS, REASSESSABLE, _log_read, _row_int,
                       precheck, read_is_billed, store_target)
 from .readpool import ReadPool
 
@@ -297,11 +297,12 @@ class SearchJob:
                        if account["access_type"] != "official" else
                        "③ 官方 API 的搜索只认它支持的操作符，带了不支持的写法会返回空或报错。"))
         if tweets:
-            # 已经抓过的（别的规则/上一轮存过）不再打分，省 LLM
+            # 只重评其他搜索规则过滤且尚未处理过的记录
             marks = ",".join("?" * len(tweets))
             with get_conn() as conn:
                 known = {r["tweet_id"] for r in conn.execute(
-                    f"SELECT tweet_id FROM target_tweets WHERE tweet_id IN ({marks})", [t.tweet_id for t in tweets])}
+                    f"SELECT tweet_id FROM target_tweets WHERE tweet_id IN ({marks}) AND NOT ({REASSESSABLE})",
+                    [t.tweet_id for t in tweets] + [rule["id"], rule["id"]])}
             tweets = [t for t in tweets if t.tweet_id not in known]
         if not tweets:
             if result.tweets and notes is not None:

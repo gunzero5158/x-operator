@@ -162,6 +162,11 @@ CREATE TABLE IF NOT EXISTS target_tweets (
                          CHECK (process_status IN ('new','queued','no_match','filtered','expired')),
     fetched_at           TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
 );
+CREATE TABLE IF NOT EXISTS search_filtered_rules (
+    target_id INTEGER NOT NULL REFERENCES target_tweets(id) ON DELETE CASCADE,
+    rule_id INTEGER NOT NULL REFERENCES search_rules(id) ON DELETE CASCADE,
+    PRIMARY KEY (target_id, rule_id)
+);
 CREATE INDEX IF NOT EXISTS ix_target_status ON target_tweets(process_status, fetched_at);
 CREATE INDEX IF NOT EXISTS ix_target_author ON target_tweets(author_id);
 

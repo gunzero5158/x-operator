@@ -536,6 +536,9 @@ class UnofficialXClient(XClient):
             return e
         if isinstance(e, E.TooManyRequests):
             return RateLimited(f"X 限流（{what}），稍后自动重试。{msg}", raw=e)
+        if isinstance(e, getattr(E, "InvalidSession", ())):
+            from ..core.error_types import SESSION_ERROR
+            return AuthExpired(SESSION_ERROR, raw=e)
         if isinstance(e, (E.Unauthorized, E.AccountLocked, E.AccountSuspended)):
             return AuthExpired(f"Cookie 失效或账号被锁/封（{what}）：请在浏览器重新登录该账号并更新 auth_token/ct0。{msg}", raw=e)
         if isinstance(e, E.DuplicateTweet):

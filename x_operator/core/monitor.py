@@ -117,16 +117,46 @@ def precheck(t: TweetData, account_handle: str, max_age_h: int | None = None) ->
     return None
 
 
+# 同一条搜索结果可以被不同规则评估，但只有首个通过的规则能接手。
+REASSESSABLE = """
+    source='search' AND process_status='filtered' AND source_rule_id IS NOT ?
+    AND NOT EXISTS (SELECT 1 FROM search_filtered_rules WHERE target_id=target_tweets.id AND rule_id=?)
+    AND NOT EXISTS (SELECT 1 FROM review_queue WHERE target_tweet_id=target_tweets.id)
+    AND NOT EXISTS (SELECT 1 FROM interactions WHERE action='reply' AND tweet_id=target_tweets.tweet_id)
+"""
+
+
 def store_target(t: TweetData, source: str, source_rule_id: int | None,
                  process_status: str = "new", score: int | None = None,
                  reason: str | None = None, views_recheck_until: datetime | None = None) -> int | None:
-    """写入 target_tweets（tweet_id 唯一，冲突则跳过返回 None）。"""
+    """写入唯一抓取记录。其他搜索规则已过滤的记录可被新规则接手。"""
     from .search_lifecycle import active_rule, check_rule
     with get_conn() as conn:
         if active_rule.get() is not None:
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
             check_rule(conn=conn)
+        if source == "search" and source_rule_id is not None and process_status in ("new", "filtered"):
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                f"SELECT id FROM target_tweets WHERE tweet_id=? AND {REASSESSABLE}",
+                (t.tweet_id, source_rule_id, source_rule_id)).fetchone()
+            if existing:
+                tid = existing["id"]
+                if process_status == "filtered":
+                    conn.execute("INSERT INTO search_filtered_rules(target_id,rule_id) VALUES (?,?)",
+                                 (tid, source_rule_id))
+                    conn.commit()
+                    return None
+                conn.execute(
+                    "UPDATE target_tweets SET source_rule_id=?, process_status='new', llm_relevance_score=?, "
+                    "llm_relevance_reason=?, lang=?, text_zh=CASE WHEN text=? THEN text_zh END, text=?, "
+                    "view_count=?, media=?, fetched_at=? WHERE id=?",
+                    (source_rule_id, score, reason, t.lang, t.text, t.text, t.view_count,
+                     json.dumps([m.as_dict() for m in t.media], ensure_ascii=False), utcnow_iso(), tid))
+                conn.commit()
+                return tid
         try:
             cur = conn.execute(
                 "INSERT INTO target_tweets(tweet_id, author_id, author_handle, text, lang, view_count, media, "
@@ -140,8 +170,7 @@ def store_target(t: TweetData, source: str, source_rule_id: int | None,
             conn.commit()
             return cur.lastrowid
         except sqlite3.IntegrityError:
-            if active_rule.get() is not None:
-                conn.rollback()
+            conn.rollback()
             return None
 
 

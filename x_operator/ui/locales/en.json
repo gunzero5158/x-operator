@@ -1,4 +1,9 @@
 {
+  "发送结果未知": "Delivery unknown",
+  "发送结果未知，请先到 X 核实后逐条恢复。": "Delivery unknown. Check X before restoring each item individually.",
+  "请先到 X 核实。若已发出或无法确定，请取消，以免重复发送。": "Check X first. Cancel if it was posted or you are unsure, to avoid duplicates.",
+  "已确认未发出": "Confirmed not posted",
+  "X 返回了未登录页面。请检查代理和账号验证，并在设置中重新登录。": "X returned a signed-out page. Check your proxy and account verification, then sign in again in Settings.",
   "越南语": "Vietnamese",
   "俄语": "Russian",
   "排队中": "Queued",

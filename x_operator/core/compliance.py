@@ -12,6 +12,7 @@ from enum import Enum
 from zoneinfo import ZoneInfo
 
 from .. import config
+from .error_types import error_type
 from ..db.database import get_conn, parse_iso, to_iso
 
 
@@ -161,8 +162,8 @@ class ComplianceGuard:
             created = parse_iso(account["created_at"])
             nurture_days = config.get_int("nurture_days", 14)
             if created and (datetime.now(timezone.utc) - created) < timedelta(days=nurture_days):
-                post_lim = max(1, post_lim // 2)
-                reply_lim = max(1, reply_lim // 2)
+                post_lim = max(1, post_lim // 2) if post_lim > 0 else 0
+                reply_lim = max(1, reply_lim // 2) if reply_lim > 0 else 0
         return post_lim, reply_lim
 
     def check_daily_limit(self, account: sqlite3.Row, action: str, now: datetime) -> GuardResult:
@@ -314,7 +315,8 @@ class ComplianceGuard:
             conn.commit()
         return True, "已人工放行到待审核" if destination == "pending" else "已人工放行，正在发送"
 
-    def restore_failed(self, item_id: int, *, expected_account_id: int | None = None) -> tuple[bool, str]:
+    def restore_failed(self, item_id: int, *, expected_account_id: int | None = None,
+                       confirmed_unsent: bool = False) -> tuple[bool, str]:
         """「失败」条目捞回任务队列：放回待审核（人再看一眼、批准后重新发），重试计数清零，上次的错误原因保留在条目上；
         时效已过的按当前设置重新给一段时效。「已回复过」的不能捞（去重账本只记一次）。返回 (是否成功, 说明)。"""
         with get_conn() as conn:
@@ -329,6 +331,9 @@ class ComplianceGuard:
             if item["status"] != "failed":
                 conn.rollback()
                 return False, "只有「失败」的条目能捞回"
+            if error_type(item["error_msg"]) == "unknown" and not confirmed_unsent:
+                conn.rollback()
+                return False, "发送结果未知，请先到 X 核实后逐条恢复。"
             if item["action_type"] == "reply" and item["target_tweet_id"]:
                 tgt = conn.execute("SELECT tweet_id FROM target_tweets WHERE id=?", (item["target_tweet_id"],)).fetchone()
                 if tgt and conn.execute("SELECT 1 FROM interactions WHERE action='reply' AND tweet_id=?", (tgt["tweet_id"],)).fetchone():
