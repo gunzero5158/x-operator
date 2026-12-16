@@ -199,6 +199,12 @@ def register(jobs) -> None:
                     ui.notify(_tr('已删除 {done} 条，保留 {kept} 条', done=done, kept=kept), type="warning" if kept else "positive")
                     render()
 
+            async def rescore(item):
+                ok, message = await run.io_bound(jobs.search.rescore, dict(item))
+                ui.notify(message, type="positive" if ok else "warning", multi_line=True)
+                if ok:
+                    render()
+
             async def rematch(tid: int, *, material_only: bool = False):
                 label = _tr('素材库匹配') if material_only else _tr('自动匹配')
                 def work(progress):
@@ -363,7 +369,7 @@ def register(jobs) -> None:
                         checkboxes[tid] = ui.checkbox(_tr('选择'), value=tid in selected, on_change=change).props("dense").mark(f"target-select-{tid}")
 
                     for t in rows:
-                        _card(t, rematch, delete_one, blacklist, pick, write, selection_box)
+                        _card(t, rematch, delete_one, blacklist, pick, write, selection_box, rescore)
                     pager('bottom')
 
             updating_filters = False
@@ -422,7 +428,7 @@ def media_tags(media_json: str | None) -> list[tuple[str, str]]:
     return out
 
 
-def _card(t, rematch, delete_one, blacklist, pick, write, selection_box=None):
+def _card(t, rematch, delete_one, blacklist, pick, write, selection_box=None, rescore=None):
     with ui.card().classes("xo-target-card w-full"):
         with ui.row().classes("xo-record-meta items-center gap-2 w-full"):
             if selection_box is not None:
@@ -459,6 +465,10 @@ def _card(t, rematch, delete_one, blacklist, pick, write, selection_box=None):
                 detail_text(_tr('打分理由'), t["llm_relevance_reason"])
         tweet_link(t["author_handle"], t["tweet_id"])
         with ui.row().classes("xo-actions gap-2 items-center flex-wrap"):
+            if (rescore and t["source"] == "search" and t["process_status"] == "filtered"
+                    and t["llm_relevance_score"] is not None and not t["queue_id"]):
+                ui.button(_tr("AI 重新打分"), icon="refresh", on_click=lambda: rescore(t)).props("dense outline") \
+                    .tooltip(_tr("达标后移入待匹配，不自动生成或发送回复。"))
             if t["queue_id"]:
                 label = QUEUE_STATUS_LABEL.get(t["queue_status"], t["queue_status"])
                 ui.link(_tr('关联任务 #{p0} · {p1} →', p0=t['queue_id'], p1=label), f"/queue?status={t['queue_status']}").classes("text-xs")

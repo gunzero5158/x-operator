@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 
 from .. import config
 from ..adapters import factory
-from ..adapters.base import RateLimited, TweetData, XClientError
+from ..adapters.base import AuthExpired, RateLimited, TweetData, XClientError
 from ..db.database import get_conn, parse_iso, to_iso, utcnow_iso
 from .compliance import author_cooldown, is_blacklisted
 from .matcher import MatchEngine
@@ -63,6 +63,28 @@ class MonitorStats:
         if self.notes:
             head += "。\n" + "\n".join(self.notes[:12])
         return head
+
+
+def read_auth_error(account, exc, operation):
+    from ..version import __version__
+    from ..ui.i18n import t
+    with get_conn() as conn:
+        changed = conn.execute(
+            "UPDATE accounts SET status='auth_error' WHERE id=? AND status='active' AND credentials IS ?",
+            (account["id"], account["credentials"])).rowcount
+        conn.commit()
+    if changed:
+        factory.invalidate(account["id"])
+    cause = type(exc.raw or exc).__name__
+    if account["access_type"] == "unofficial":
+        import re
+        from importlib.metadata import version
+        size = re.search(r"\b(\d+) bytes, no webpack manifest", str(exc.raw))
+        if size:
+            cause += f" ({size[1]} bytes, no webpack manifest)"
+        cause += f" · twifork {version('twifork')}"
+    action = t("账号已暂停，请检查代理、账号验证和登录凭据。") if changed else t("账号已变更，请刷新。")
+    return f"v{__version__} · @{account['handle']} · {operation} · {cause} · {action}"
 
 
 def get_read_account() -> sqlite3.Row | None:
@@ -287,6 +309,11 @@ class MonitorJob:
                     client = clients.get(account["id"]) or factory.get_client(account)
                     clients[account["id"]] = client
                     return account, client, why
+                except AuthExpired as e:
+                    stats.errors += 1
+                    detail = read_auth_error(account, e, "get_user_tweets")
+                    stats.notes.insert(0, detail)
+                    _log_read(account["id"], _kind_of(account), "get_user_tweets", 0, success=False, error=detail)
                 except (XClientError, ValueError) as e:   # 凭据坏了 / 主号误配通道：这个号这次不用，换下一个
                     stats.errors += 1
                     stats.notes.insert(0, f"❌ 账号 @{account['handle']} 无法连接：{e}")
@@ -326,6 +353,12 @@ class MonitorJob:
                     result = client.get_user_tweets(user["x_user_id"], since_id=fetch_since, max_results=MAX_FETCH,
                                                     include_replies=bool(user["include_replies"]), start_time=fetch_start)
                     _log_read(account["id"], client.api_kind, "get_user_tweets", result.reads_consumed)
+                    break
+                except AuthExpired as e:
+                    stats.errors += 1
+                    detail = read_auth_error(account, e, "get_user_tweets")
+                    stats.notes.insert(0, f"❌ @{user['handle']} · {detail}")
+                    _log_read(account["id"], client.api_kind, "get_user_tweets", 0, success=False, error=detail)
                     break
                 except RateLimited as e:
                     _log_read(account["id"], client.api_kind, "get_user_tweets", 0, success=False, error=str(e))

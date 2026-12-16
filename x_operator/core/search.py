@@ -16,16 +16,16 @@ from datetime import datetime, timedelta, timezone
 from typing import NamedTuple
 
 from ..adapters import factory
-from ..adapters.base import RateLimited, TweetData, XClientError
+from ..adapters.base import AuthExpired, RateLimited, TweetData, XClientError
 from ..db.database import get_conn, to_iso, utcnow_iso
-from ..llm.client import LLMClient, LLMError, timeout_for
+from ..llm.client import LLMClient, LLMError, LLMTruncatedError, model_for, timeout_for
 from . import budget
 from .langdetect import LANG_LABEL  # noqa: F401  规则页等处仍从 search 取
 from .langdetect import lang_allowed, lang_name, rule_langs_normalized, x_search_code
 from .matcher import MatchEngine
 from .search_lifecycle import active_rule, check_rule, SearchCancelled
 from .monitor import (FILTER_REASONS, REASSESSABLE, _log_read, _row_int,
-                      precheck, read_is_billed, store_target)
+                      precheck, read_auth_error, read_is_billed, store_target)
 from .readpool import ReadPool
 
 
@@ -185,8 +185,110 @@ class SearchJob:
                 return row
         return fallback
 
+    def _score_batches(self, rule, payload, read_media, notes, *, strict=False):
+        from ..ui.i18n import t
+        from ..version import __version__
+        configured = self.llm.configured
+        model = model_for("relevance") if configured else t("未配置 LLM")
+        scores = {}
+        fallback = splits = 0
+        issues = set()
+
+        def score(batch, depth=0):
+            nonlocal fallback, splits
+            check_rule(rule["id"])
+            problem = "IncompleteResults"
+            try:
+                rows = self.llm.score_relevance(rule["semantic_criteria"], batch, with_media=read_media)
+            except LLMError as exc:
+                if isinstance(exc, LLMTruncatedError):
+                    if len(batch) > 1 and depth < 3:
+                        splits += 1
+                        mid = len(batch) // 2
+                        score(batch[:mid], depth + 1)
+                        score(batch[mid:], depth + 1)
+                        return
+                    problem = t("模型输出被截断") + " (finish_reason=length)"
+                else:
+                    status = re.search(r"网关返回 (\d{3})", str(exc))
+                    problem = f"HTTP {status[1]}" if status else type(exc).__name__
+                rows = []
+            valid = {str(r.get("tweet_id", "")).strip(): r for r in rows if isinstance(r, dict)
+                     and re.search(r"\d", str(r.get("score", "")))} if isinstance(rows, list) else {}
+            missing = []
+            for item in batch:
+                key = item["tweet_id"]
+                if key in valid:
+                    scores[key] = valid[key]
+                else:
+                    missing.append(item)
+            if strict and not self.llm.configured:
+                raise LLMError(t("未配置 LLM"))
+            if missing:
+                if strict:
+                    raise LLMError(problem)
+                issues.add(problem)
+                fallback += len(missing)
+                for row in self.llm.score_relevance_heuristic(missing):
+                    row["reason"] = t("LLM 打分失败（{error}），改用关键词粗略打分：{reason}",
+                                      error=problem, reason=row["reason"])
+                    scores[row["tweet_id"]] = row
+
+        for start in range(0, len(payload), 8):
+            score(payload[start:start + 8])
+        if notes is not None:
+            ai = len(payload) - fallback if configured else 0
+            summary = t("AI 打分成功 {ai} 条，失败后降级 {failed} 条，未配置时粗估 {offline} 条，截断拆分 {splits} 次",
+                        ai=ai, failed=fallback, offline=len(payload) - ai - fallback, splits=splits)
+            if issues and read_media and any(p.get("media") for p in payload):
+                issues.add(t("已开启读取附图打分，请检查模型是否不支持图片。"))
+            notes.insert(0, " · ".join([f"v{__version__}", rule["name"], model, summary, *sorted(issues)]))
+        return scores
+
+    def rescore(self, item):
+        """Re-evaluate an existing search score without creating a reply."""
+        import json
+        from ..ui.i18n import t
+        if not self.llm.configured:
+            return False, t("未配置 LLM")
+        stale = t("记录或规则已变更，请刷新。")
+        with get_conn() as conn:
+            rule = conn.execute("SELECT * FROM search_rules WHERE id=?", (item["source_rule_id"],)).fetchone()
+        if not rule:
+            return False, stale
+        payload = {k: item[k] for k in ("tweet_id", "author_handle", "text")}
+        read_media = bool(rule["read_media"])
+        if read_media:
+            payload["media"] = json.loads(item["media"] or "[]")
+        try:
+            row = self._score_batches(rule, [payload], read_media, None, strict=True)[item["tweet_id"]]
+        except SearchCancelled:
+            return False, stale
+        except LLMError as exc:
+            return False, f"{model_for('relevance')} · {exc}"
+        score = coerce_score(row["score"])
+        limit = rule["min_llm_score"]
+        reason = t("AI 重新打分 {score}/10，达标分 {limit}。{reason}", score=score, limit=limit,
+                   reason=row.get("reason") or "")
+        with get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute("SELECT * FROM search_rules WHERE id=?", (rule["id"],)).fetchone()
+            if not current or any(current[k] != rule[k] for k in ("min_llm_score", "semantic_criteria", "read_media")):
+                conn.rollback()
+                return False, stale
+            changed = conn.execute(
+                "UPDATE target_tweets SET llm_relevance_score=?, llm_relevance_reason=?, process_status=? "
+                "WHERE id=? AND source='search' AND source_rule_id=? AND process_status='filtered' "
+                "AND llm_relevance_score=? AND llm_relevance_reason IS ? "
+                "AND NOT EXISTS (SELECT 1 FROM review_queue WHERE target_tweet_id=target_tweets.id) "
+                "AND NOT EXISTS (SELECT 1 FROM interactions WHERE action='reply' AND tweet_id=target_tweets.tweet_id)",
+                (score, reason, "new" if score >= limit else "filtered", item["id"], rule["id"],
+                 item["llm_relevance_score"], item["llm_relevance_reason"])).rowcount
+            conn.commit()
+        return (True, reason) if changed else (False, stale)
+
     def run_rule(self, rule: sqlite3.Row, account: sqlite3.Row,
-                 notes: list[str] | None = None, progress=None) -> list[ScoredCandidate]:
+                 notes: list[str] | None = None, progress=None, *, resolved=False) -> list[ScoredCandidate]:
         """抓取 + 预过滤 + 打分。返回按推文 id 升序的候选（含被预过滤的，prefiltered 字段说明原因）。
         notes：可选，运行中的提示（比如回溯被钳到 7 天）追加到这里。
         progress(0~1, 文字)：可选，进度回调（抓取 → 0.3，打分完 → 0.6，剩下留给生成回复）。"""
@@ -196,7 +298,7 @@ class SearchJob:
 
         check_rule(rule["id"])
         feed = is_feed_rule(rule)
-        if feed:
+        if feed and not resolved:
             account = self.feed_account(rule, account)
         client = factory.get_client(account)
         query = effective_query(rule, access_type=account["access_type"])
@@ -333,17 +435,7 @@ class SearchJob:
             read_media = bool(_rule_get(rule, "read_media", 0))
             payload = [{"tweet_id": t.tweet_id, "author_handle": t.author_handle, "text": t.text,
                         **({"media": [m.as_dict() for m in t.media]} if t.media else {})} for t in to_score]
-            try:
-                scores = self.llm.score_relevance(rule["semantic_criteria"], payload, with_media=read_media)
-            except LLMError as e:
-                scores = self.llm.score_relevance_heuristic(payload)
-                for s in scores:
-                    s["reason"] = f"LLM 打分失败（{str(e)[:160]}），改用关键词粗略打分：" + s.get("reason", "")
-                if read_media and any("media" in p for p in payload) and notes is not None:
-                    notes.append(f"⚠ 规则「{rule['name']}」开了「读取附图打分」但 LLM 调用失败：{str(e)[:120]}。"
-                                 "如果是网关返回 400，多半是「设置 → LLM」里的轻量模型不支持图片输入，换成多模态模型或把这个开关关掉")
-            # LLM 可能把 tweet_id 当成数字返回；分数也可能是 "8/10" 之类
-            score_map = {str(s.get("tweet_id", "")).strip(): s for s in (scores or []) if isinstance(s, dict)}
+            score_map = self._score_batches(rule, payload, read_media, notes)
             for t in to_score:
                 s = score_map.get(t.tweet_id, {"score": 0, "reason": "LLM 没有返回这条的打分"})
                 scored.append(ScoredCandidate(t, coerce_score(s.get("score", 0)), str(s.get("reason", "") or "")))
@@ -397,10 +489,20 @@ class SearchJob:
                 while True:
                     pool.wait_gap()
                     check_rule()
+                    if is_feed_rule(rule):
+                        account = self.feed_account(rule, account)
                     pool.note_request(account)
                     try:
-                        scored = self.run_rule(rule, account, notes=stats.notes,
+                        scored = self.run_rule(rule, account, notes=stats.notes, resolved=True,
                                                progress=lambda sub, text, i=i: _p(i, sub, text))
+                        break
+                    except AuthExpired as e:
+                        operation = "home_timeline" if is_feed_rule(rule) else "search_recent"
+                        detail = read_auth_error(account, e, operation)
+                        stats.errors += 1
+                        stats.notes.insert(0, f"❌ {rule['name']} · {detail}")
+                        _log_read(account["id"], _kind(account), operation, 0, success=False, error=detail)
+                        scored = None
                         break
                     except RateLimited as e:
                         # 撞 429：暂停该号，换下一个号重试这条规则；挑不出号了就把这条规则留到下次
@@ -412,6 +514,8 @@ class SearchJob:
                             raise XClientError(f"换不到号了：{why}。这条规则下次运行再抓") from e
                         account = nxt
                 check_rule()
+                if scored is None:
+                    continue
                 stats.tweets_fetched += len(scored)
                 newest_id = None
                 for k, cand in enumerate(scored):

@@ -31,6 +31,10 @@ class LLMFormatError(LLMError):
     pass
 
 
+class LLMTruncatedError(LLMFormatError):
+    """Provider stopped at the output limit."""
+
+
 class LLMTimeoutError(LLMError):
     """模型在「返回超时」内没有给出结果。不重试：不同模型生成速度差别很大，该调的是设置里的超时，不是多等几轮。"""
     pass
@@ -190,7 +194,7 @@ class LLMClient:
                         last_err = ("LLM 输出被截断（超过了输出长度上限），JSON 不完整。"
                                     "请减少「生成条数」或缩短要求；也可能是网关限制了单次输出长度。")
                         self._log(scene, False, usage, started, error=last_err)
-                        raise LLMFormatError(last_err)
+                        raise LLMTruncatedError(last_err)
                     if obj is None and _looks_like_refusal(content):
                         last_err = ("模型拒绝了这个请求，没有按要求输出，它的原话：「" + _snippet(content) + "」。"
                                     "这通常是模型的内容策略在起作用（主题涉及成人/擦边/敏感内容时尤其常见），不是程序故障。"
@@ -258,7 +262,7 @@ class LLMClient:
             else:
                 score, reason = 7, "关键词已命中且有完整上下文，默认保留，交给人工审核判断"
             results.append({"tweet_id": t["tweet_id"], "score": score,
-                            "reason": "未配置 LLM，关键词粗略打分：" + reason})
+                            "reason": reason})
         return results
 
     def match_heuristic(self, tweet_text: str, tweet_lang: str, candidates: list[dict]) -> dict:
@@ -290,7 +294,10 @@ class LLMClient:
 
     def score_relevance(self, semantic_criteria: str, tweets: list[dict], with_media: bool = False) -> list[dict]:
         if not self.configured:
-            return self.score_relevance_heuristic(tweets)
+            rows = self.score_relevance_heuristic(tweets)
+            for row in rows:
+                row["reason"] = "未配置 LLM，关键词粗略打分：" + row["reason"]
+            return rows
         messages = self.relevance_messages(semantic_criteria, tweets, with_media)
         obj = self.chat_json("relevance", messages, required_keys=["results"], temperature=0.2)
         return obj["results"]
